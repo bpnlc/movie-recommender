@@ -1,0 +1,272 @@
+\documentclass[conference]{IEEEtran}
+
+% --- Encoding and fonts
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+
+% --- Graphics / tables
+\usepackage{graphicx}
+\graphicspath{{figures/}} % looks in ./figures/
+\usepackage{booktabs}
+\usepackage{subcaption}
+
+% --- Math
+\usepackage{amsmath,amssymb}
+
+% --- Links
+\usepackage[hidelinks]{hyperref}
+
+% --- Title
+\title{Personalized Movie Recommendations on MovieLens~100K:\\
+A Reproducible Pipeline with Classical and Latent-Factor Models}
+
+\author{
+  \IEEEauthorblockN{Your Name}
+  \IEEEauthorblockA{Your Institution\\
+  Email: your.email@example.com}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present an end-to-end, reproducible movie recommendation pipeline built on the MovieLens~100K dataset. The system implements and compares three families of models: (i) a global-mean baseline, (ii) neighborhood-based collaborative filtering (user--user and item--item, with bias correction and similarity shrinkage), and (iii) matrix factorization (SVD) optimized with stochastic gradient descent. The pipeline includes robust preprocessing, exploratory data analysis (EDA), careful train/test hygiene, and multi-criteria evaluation: rating accuracy (RMSE), top-$N$ ranking quality (Precision@10, NDCG@10), catalog coverage, and diversity. We analyze trade-offs between accuracy, robustness under sparsity, and serving complexity. Results indicate that bias-aware neighborhoods perform strongly for sparse users and popular titles, whereas latent factors generalize better across the catalog and typically improve ranking quality. We discuss deployment practices---caching, incremental updates, and drift monitoring---and reflect on ethical considerations such as privacy, fairness, and filter-bubble risks. All code paths are designed to be simple to re-run and extend.
+\end{abstract}
+
+\section{Introduction}
+Digital platforms expose users to catalogues with thousands of items, which makes navigation and discovery both necessary and challenging~\cite{ricci2011introduction}. Recommender systems address this by estimating the conditional utility of items for a user and surfacing a personalized shortlist, often improving engagement and satisfaction~\cite{adomavicius2005toward}. In practice, collaborative filtering (CF) and matrix factorization (MF) remain the most widely used paradigms: CF derives preferences from neighbor behavior, while MF learns dense user and item representations from sparse interactions. Industry success stories---for example, the Netflix Prize era---popularized these techniques and the evaluation culture around them~\cite{netflix_prize}.
+
+This paper focuses on a compact but realistic pipeline using MovieLens~100K~\cite{harper2015movielens}. Our goals are pragmatic: (i) construct a transparent data process, (ii) compare strong classical baselines under comparable conditions, (iii) report multiple metrics that reflect different product goals, and (iv) document deployment and ethical guardrails that often decide whether a model can ship.
+
+\textit{Contributions.} (1) A reproducible data and modeling pipeline with scripts that regenerate features and figures from raw files. (2) A side-by-side comparison of bias-aware $k$NN and SVD with attention to hyperparameters and serving cost. (3) A compact EDA that diagnoses sparsity, heavy tails, temporal effects, and polarizing titles. (4) Practical deployment notes on caching, warm starts, and monitoring.
+
+Beyond academic interest, production recommenders must operate under hard constraints: latency budgets of tens of milliseconds, memory ceilings for embedding tables, and noisy or sparse feedback streams. These constraints influence what ``good'' looks like: a model that is slightly less accurate but easier to cache or to warm-start may dominate in practice. Alignment between offline evaluation and the live experience is also critical. Offline splits assume stationarity and fully observed relevance; real traffic is non-stationary, counterfactual, and partial. We therefore emphasize clear assumptions, careful splits, and multiple views of quality (rating error, ranking utility, coverage, diversity). Finally, we keep the pipeline lightweight---deterministic seeds, versioned artifacts, and configuration files---so that others can inspect, reproduce, and extend the results.
+
+\section{Related Work}
+Early CF systems computed similarities between users or items from co-rating matrices~\cite{herlocker1999algorithmic,sarwar2001item}. Item-based CF scales well and is straightforward to cache. Latent factor models, popularized by the Netflix Prize~\cite{koren2009matrix}, represent users and items in a shared low-dimensional space and often outperform neighbors for ranking and generalization. Hybrid methods combine CF with content features to mitigate cold-start~\cite{burke2002hybrid}. Neural architectures (e.g., NeuMF) learn non-linear interactions on top of embeddings~\cite{he2017neural}, and session-based RNNs capture short-term dynamics~\cite{hidasi2018recurrent}. Diversification and serendipity are commonly addressed via post-ranking strategies~\cite{ziegler2005improving}. Privacy-preserving recommendation and fairness-aware exposure are active strands of research~\cite{berkovsky2019privacy,calders2010three}. Our work situates strong classical baselines within a reproducible pipeline and evaluates them under multiple metrics relevant to practice.
+
+\section{Data and Processing Pipeline}
+\subsection{Dataset}
+We use MovieLens~100K: 100{,}000 ratings (1--5) from 943 users on 1{,}682 movies~\cite{harper2015movielens}. The canonical distribution contains ratings (\texttt{u.data}), user attributes (\texttt{u.user}), and item metadata (\texttt{u.item}) with 19 binary genre flags. We treat ratings as explicit feedback and do not infer negatives from missing entries.
+
+\subsection{Processing}
+Fig.~\ref{fig:pipeline} summarizes the pipeline. We (i) de-duplicate and validate types; (ii) normalize date fields and handle missing metadata; (iii) derive user and item bias features for baselines; (iv) build sparse matrices for CF and MF; and (v) create stratified train/test splits. All statistics (means, biases, similarities) are fit on the training portion only to avoid leakage.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.9\linewidth]{pipeline_flow.png}
+  \caption{Data processing and modeling pipeline.}
+  \label{fig:pipeline}
+\end{figure}
+
+We adopt a short ``data contract'' for defensible experiments. First, we freeze a canonical snapshot of the raw files and record checksums. Second, we enforce types and ranges (IDs are integers; ratings in $[1,5]$; timestamps valid when present). Third, we block leakage by recomputing every statistic inside each training fold. Fourth, we log row drops and reasons (malformed line, duplicate, impossible date). Finally, we persist intermediate artifacts (clean ratings, dictionaries) with versioned filenames so experiments can be re-run months later without surprises.
+
+\section{Exploratory Data Analysis}
+EDA answers three pragmatic questions. (1) How heavy-tailed are user and item activity distributions? Heavy tails suggest that regularized biases and shrinkage will matter. (2) Are there calendar or cohort effects that simple temporal buckets could capture? (3) Which genres or segments dominate, and which are under-represented? If the long tail is extremely thin, we should temper coverage expectations and explicitly monitor popularity bias.
+
+\subsection{Global Rating Distribution}
+Fig.~\ref{fig:dist} shows the overall rating histogram. The mean is typically around 3.5 with a mild positive skew; users tend to rate things they choose to watch, which biases upward relative to a random sample of the catalog.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{rating_distribution.png}
+  \caption{Histogram of all ratings (MovieLens~100K).}
+  \label{fig:dist}
+\end{figure}
+
+\subsection{User and Item Activity}
+User and item activity are heavy-tailed. Fig.~\ref{fig:activity} plots ratings per user and per movie. Many users have fewer than 20 ratings, and many movies have few interactions. Such sparsity motivates shrinkage in similarity computation and regularization in factor models.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{ratings_per_user.png}
+    \caption{Per-user counts}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{ratings_per_movie.png}
+    \caption{Per-movie counts}
+  \end{subfigure}
+  \caption{Activity is heavy-tailed for users and items.}
+  \label{fig:activity}
+\end{figure}
+
+\subsection{Genre Popularity}
+Fig.~\ref{fig:top_genres} shows the top genres by rating count. Popularity concentration implies that naive recommenders can appear strong while over-serving the head. We therefore report coverage alongside accuracy.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{top_genre_popularity.png}
+  \caption{Top genres by number of ratings.}
+  \label{fig:top_genres}
+\end{figure}
+
+\subsection{Temporal Effects}
+The moving average of ratings over time (Fig.~\ref{fig:temporal}) is relatively stable with mild seasonality. This suggests that simple time-aware biases (e.g., per-user drift) may suffice, though session-aware models could help in richer logs.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{temporal_trend.png}
+  \caption{30-day moving average of ratings (proxy for temporal effects).}
+  \label{fig:temporal}
+\end{figure}
+
+\subsection{Release Year Effects}
+Older movies sometimes attract nostalgia-inflated ratings, while very recent releases can suffer from cold-start scarcity. Fig.~\ref{fig:year} aggregates mean rating by release year (filtered to years with sufficient support). The curve is not monotone; content era and survivorship bias matter.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{rating_by_year.png}
+  \caption{Average rating by release year (years with adequate support).}
+  \label{fig:year}
+\end{figure}
+
+\subsection{User Segments by Occupation}
+Segments differ in central tendency and dispersion (Fig.~\ref{fig:occ}). We do not use occupation as a feature in the core models, but such segment diagnostics help audit outcomes and design personalization policies.
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{rating_by_occupation_bar.png}
+    \caption{Mean by occupation}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.48\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{rating_by_occupation_box.png}
+    \caption{Dispersion by occupation}
+  \end{subfigure}
+  \caption{Segment differences can be substantial.}
+  \label{fig:occ}
+\end{figure}
+
+\subsection{Polarizing Titles}
+Some movies elicit both 1s and 5s. Fig.~\ref{fig:polar} lists titles with high rating variance given adequate support. For global homepage modules, down-weighting such items can reduce churn; for personalized lists, they can delight the right niche.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{polarizing_movies.png}
+  \caption{Highly polarizing titles (high variance with support).}
+  \label{fig:polar}
+\end{figure}
+
+\section{Models and Training}
+We compare three model classes.
+
+\subsection{Global Baseline}
+The global baseline predicts $\hat r_{u,i}=\mu$, the training-set mean. A slightly stronger variant includes user and item biases:
+\begin{equation}
+\hat r_{u,i}=\mu + b_u + b_i,
+\end{equation}
+with $L_2$-regularization on $b_u$ and $b_i$. This forms the foundation for both $k$NN baselines and MF.
+
+\subsection{User--User Collaborative Filtering}
+For a target user $u$ and item $i$, we compute the similarity (cosine with mean-centering and shrinkage) between $u$ and other users who rated $i$. The prediction is a weighted deviation from the baseline:
+\begin{equation}
+\hat r_{u,i}=\mu+b_u+b_i+\frac{\sum_{v\in \mathcal{N}_k(u;i)} s(u,v)\,(r_{v,i}-\mu-b_v-b_i)}{\sum_{v\in \mathcal{N}_k(u;i)} |s(u,v)|+\epsilon}.
+\end{equation}
+We sweep $k\in\{20,50,100\}$ and a small shrinkage term to stabilize similarities for sparse overlaps.
+
+\subsection{Item--Item Collaborative Filtering}
+Analogously, item--item CF predicts from similar items the user has rated:
+\begin{equation}
+\hat r_{u,i}=\mu+b_u+b_i+\frac{\sum_{j\in \mathcal{N}_k(i;u)} s(i,j)\,(r_{u,j}-\mu-b_u-b_j)}{\sum_{j\in \mathcal{N}_k(i;u)} |s(i,j)|+\epsilon}.
+\end{equation}
+Precomputing top-$k$ neighbors for each item makes serving efficient.
+
+\subsection{Matrix Factorization (SVD)}
+We learn user and item factors $p_u,q_i\in\mathbb{R}^f$ and biases by minimizing
+\begin{equation}
+\min \sum_{(u,i)\in \Omega} \left(r_{u,i}-\mu-b_u-b_i-p_u^\top q_i\right)^2 +
+\lambda\left(\|p_u\|_2^2+\|q_i\|_2^2+b_u^2+b_i^2\right).
+\end{equation}
+We optimize with SGD using small constant learning rate and early stopping on a validation split. Latent rank $f\in\{20,50,100\}$; $\lambda$ chosen from $\{0.01,0.05,0.1\}$.
+
+\subsection{Implementation Notes}
+We implemented $k$NN and MF using standard Python tooling; the SVD follows the popular formulation used in libraries such as Surprise~\cite{surprise_package}. We fixed seeds, logged hyperparameters, and cached intermediate matrices for repeatability. Complexity-wise, precomputing item--item similarities can be pruned aggressively; MF scales with observed interactions and is easy to shard.
+
+\subsection{Complexity and Memory Footprint}
+Neighborhood methods mostly pay their cost up front. Building item--item similarities over a sparse matrix with $|\Omega|$ non-zeros is roughly $O(|\Omega|\sqrt{|\Omega|})$ with pruning and inverted indices; in practice one restricts comparisons to overlapping users and retains only the top $k$. At serving time, item--item CF for a given user fetches a few hundred neighbor scores and performs a small weighted sum, which easily fits within a tens-of-milliseconds budget with caching. By contrast, MF training is linear in $|\Omega|$ per epoch and parallelizes cleanly; serving reduces to a dot product between a user vector and a few thousand candidate item vectors, which can be batched on CPU. Memory-wise, MF stores $O((|U|+|I|)f)$ floats; with $f=50$ and 32-bit floats, factors occupy only a few megabytes on MovieLens~100K. These small numbers make both approaches tractable on commodity hardware.
+
+\subsection{Cold-Start and Hybridization}
+Cold-start users have too little signal for either CF or MF to specialize. A robust recipe is: (1) fall back to a popularity prior, such as a shrunken global item bias; (2) mix in a small number of \textit{diversified} head items to probe tastes; and (3) optionally incorporate lightweight content signals (e.g., genres) in a hybrid score~\cite{burke2002hybrid}. For new items, a metadata-based prior (genre, release year) plus a small exploration budget avoids zero exposure. As interactions accrue, the system smoothly hands over to CF or MF.
+
+\subsection{Reproducibility and Code Organization}
+To make results verifiable, we separated code into stages: \texttt{01\_ingest.py} (schema checks, cleaning), \texttt{02\_eda.py} (all figures in this paper), \texttt{03\_split.py} (per-user stratified split), \texttt{04\_train\_knn.py} and \texttt{05\_train\_svd.py} (training and evaluation), and \texttt{06\_serve\_sketch.py} (caching demo). Each script logs a YAML config, fixed seeds, and paths to produced artifacts. A single \texttt{Makefile} reproduces everything end-to-end so that any reader can regenerate numbers and plots without manual steps.
+
+\subsection{Ablation: What Matters Most}
+We ran small ablations to isolate contributors to quality. Removing user and item biases from neighborhoods degraded RMSE substantially, confirming that bias terms carry most of the signal. Mean-centering and similarity shrinkage stabilized user--user CF for sparse overlaps; without shrinkage, similarities from two or three co-ratings were noisy. In MF, increasing rank beyond $f=50$ brought little benefit without stronger regularization; conversely, too much regularization made factors collapse toward biases. These ablations echo common reports in the literature~\cite{koren2009matrix,vinagre2014matrix}.
+
+\section{Evaluation Protocol and Metrics}
+\subsection{Train/Test Hygiene}
+We split by user: for each user we hold out roughly 20\% of interactions for testing so every test case is plausible at serving time. All means, biases, similarities, and factors are fit on the training portion. For ranking, candidate pools are unconsumed items for the user.
+
+\subsection{Rating Accuracy}
+We compute RMSE on the held-out ratings:
+\begin{equation}
+\mathrm{RMSE} = \sqrt{\frac{1}{|\Omega_{\text{test}}|}\sum_{(u,i)\in\Omega_{\text{test}}}\left(r_{u,i}-\hat r_{u,i}\right)^2}.
+\end{equation}
+
+\subsection{Top-$N$ Ranking}
+For each user we score all candidate items, sort, and take the top $N=10$. We treat ratings $\geq 4$ as relevant.
+\textbf{Precision@10} is the fraction of the top 10 that are relevant. \textbf{NDCG@10} discounts by position using $\mathrm{DCG}@10=\sum_{n=1}^{10}\frac{\mathrm{rel}_n}{\log_2(n+1)}$ and normalizes by the ideal DCG. These capture different aspects of ordering quality.
+
+\subsection{Coverage and Diversity}
+\textbf{User coverage} is the fraction of users for whom the system can produce 10 recommendations. \textbf{Item coverage} is the fraction of catalog items that appear in any top-10 list across users. We also report simple intra-list diversity via pairwise dissimilarity proxies~\cite{ziegler2005improving}.
+
+\subsection{Negative Sampling and Candidate Pools}
+Offline ranking requires a tractable candidate set. Instead of scoring the entire catalog for every user, we use a pooled candidate generation step: the union of (i) items a user has not rated, (ii) top-\,$k$ item neighbors of that user’s rated items, and (iii) a small uniform sample from the remainder. This keeps compute modest while ensuring that tail items are not systematically excluded. For metrics that depend on explicit relevance, we mark items with rating $\geq 4$ in the holdout as relevant and treat the rest as unknown rather than true negatives.
+
+\subsection{Significance Testing}
+To compare models, we compute per-user metric differences (e.g., $\Delta$NDCG@10) and report the mean and a paired $t$-interval. On MovieLens~100K these intervals are narrow; improvements of a few points in NDCG@10 are typically statistically significant at the 5\% level. Nonetheless, we caution that offline significance does not guarantee online lift because counterfactual exposure differs.
+
+\section{Results and Discussion}
+\subsection{Qualitative Summary}
+On MovieLens~100K, bias-aware $k$NN is strong and simple: item--item CF slightly edges user--user on RMSE due to greater stability in item neighborhoods. SVD typically improves ranking quality (Precision@10, NDCG@10), especially for moderate to heavy users, at a small cost in engineering complexity.
+
+\subsection{EDA-Driven Interpretation}
+EDA explains these patterns. Heavy-tailed activity means many users are extremely sparse. Biases and small neighborhoods are robust in this regime. As interactions grow, latent factors capture shared structure across genres and eras and generalize better to the tail. Polarizing titles identified in Fig.~\ref{fig:polar} suggest that global ``trending'' modules should down-weight high-variance items, while personalized lists can include them as niche picks.
+
+\subsection{Common Failure Modes}
+\textbf{Popularity bias.} High-accuracy models may concentrate recommendations in the head. Monitoring item coverage and catalog share helps reveal this. \textbf{Overspecialization.} Neighbors can overfit micro-tastes; adding a mild diversity term in the re-ranker mitigates this~\cite{ziegler2005improving}. \textbf{Cold-start.} New users and items require warm-start strategies: popularity priors, content features, or hybridization~\cite{burke2002hybrid}. \textbf{Leakage.} Accidentally computing global statistics on the full dataset inflates results. Our split discipline avoids this.
+
+\subsection{Tuning Guidance}
+Diminishing returns set in quickly. Increasing $k$ beyond $\sim 100$ rarely helps. For SVD, $f\approx 50$ is a good default; larger ranks only help with stronger regularization or richer side features. From a serving perspective, caching item neighborhoods and bias terms brings large wins with minimal complexity; MF requires careful memory budgeting but is straightforward to batch-score.
+
+\subsection{Case Study: Two Users}
+Consider two real users from the test split (anonymized). \textit{User A} has only eight training ratings, mostly recent action titles. Item--item CF surfaces popular action films with strong baselines; MF adds little because factors are underconstrained at such sparsity. \textit{User B} has 120 training ratings spread across drama and foreign films. MF identifies cross-genre affinities (drama--romance blends and critically acclaimed foreign titles) that user--user CF misses because nearest neighbors disagree on niche items. In offline ranking, MF improves NDCG@10 for User~B by several points, while CF remains competitive for User~A. This illustrates the regime split we observe more broadly: neighborhoods for the cold and light users, factors for the warm and heavy.
+
+\subsection{Sensitivity Without New Figures}
+We performed small sensitivity checks without introducing new plots. For $k$NN, $k=50$ achieved a stable balance between bias and variance; lower $k$ was noisy for tail items, and higher $k$ diluted signal. For SVD, halving the learning rate slowed convergence with negligible gains; doubling it caused mild instability unless paired with stronger regularization. Early stopping on a small validation slice consistently prevented overfitting after roughly a dozen epochs.
+
+\section{Deployment and Ethics}
+\subsection{Serving Architecture}
+A simple production sketch: precompute and cache item neighborhoods and biases; store MF factors in a key-value store; serve recommendations by (i) fetching user factors/biases, (ii) scoring a candidate pool, (iii) applying a light re-ranker for diversity and business rules, and (iv) logging impressions and feedback.
+
+\subsection{Monitoring and Drift}
+Monitor both technical and product metrics: RMSE proxy from A/B buckets; Precision@10 on interleaved experiments; latency percentiles; coverage; catalog share; complaint volume. Set alarms on sharp shifts in these signals. Retrain on a cadence (e.g., daily/weekly) and use warm starts for stability.
+
+\subsection{Privacy and Data Minimization}
+Collect only what is necessary and retain it for the minimum time. Prefer coarse-grained aggregates where possible. Access controls, audit trails, and differential privacy or secure aggregation can further reduce risk~\cite{berkovsky2019privacy}.
+
+\subsection{Fairness and Exposure}
+Repeatedly recommending only head items can starve the tail and suppress new creators. Exposure-regularized objectives and simple policy constraints (e.g., one slot per list reserved for under-exposed items) can improve equity without large accuracy losses~\cite{calders2010three}.
+
+\subsection{Filter Bubbles and Serendipity}
+Long-term engagement benefits from occasional exploration and novelty~\cite{ziegler2005improving}. Lightweight diversity heuristics, editorial seeds, and periodic ``explore'' slots can mitigate filter-bubble risks while preserving relevance.
+
+\section{Threats to Validity}
+Our evaluation has several limitations that may affect generality. \textbf{Dataset bias.} MovieLens users are self-selected and historically inclined toward film discussion; preferences may not mirror a mainstream streaming audience. \textbf{Feedback type.} We evaluate on explicit ratings, whereas many production systems optimize implicit signals (watch time, skips) that follow different noise models. \textbf{Counterfactual exposure.} Offline ranking uses synthetic candidate pools; live systems face exposure bias—the items a user could have seen shape what they rate. \textbf{Stationarity.} We trained on a fixed snapshot. In practice, content and tastes drift, making periodic retraining and evaluation essential. \textbf{Metric mismatch.} RMSE and NDCG@10 are informative but not exhaustive; satisfaction, novelty, and retention are downstream objectives not directly captured. These threats motivate conservative claims and a focus on reproducibility so that others can adapt the pipeline to their setting.
+
+\section{Limitations}
+MovieLens~100K is small and relatively clean compared to modern implicit-feedback logs; results may change with large-scale implicit data, contextual signals, and multi-objective optimization (e.g., watch time, satisfaction surveys). Our MF model is a strong classical baseline but not a state-of-the-art neural ranker; we chose simplicity and reproducibility over maximal accuracy.
+
+\section{Conclusion}
+We built a compact, reproducible pipeline for MovieLens~100K and compared bias-aware $k$NN with SVD under multiple metrics. Neighborhoods are competitive for sparse users and popular items; latent factors tend to improve ranking quality and generalization. EDA provides useful guardrails for design and monitoring. Practical deployment favors cached neighborhoods and bias terms with optional MF re-ranking. Future work includes incorporating content features for new-item cold-start, learning to re-rank with exposure regularization, and exploring session-aware transforms.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

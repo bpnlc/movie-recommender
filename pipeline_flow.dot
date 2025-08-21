@@ -1,0 +1,14 @@
+digraph pipeline {
+  rankdir=LR;
+  node [shape=box, style=rounded];
+  LoadData       [label="Load Data"];
+  CleanData      [label="Clean Data"];
+  MergeData      [label="Merge Tables"];
+  FeatureExtract [label="Extract Features"];
+  SplitData      [label="Train/Test Split"];
+  TrainModels    [label="Train Models"];
+  Evaluate       [label="Evaluate"];
+  Deploy         [label="Deploy"];
+
+  LoadData -> CleanData -> MergeData -> FeatureExtract -> SplitData -> TrainModels -> Evaluate -> Deploy;
+}

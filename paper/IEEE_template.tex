@@ -1,0 +1,198 @@
+\documentclass\[conference]{IEEEtran}
+% Encoding and symbol packages
+\usepackage\[T1]{fontenc}
+\usepackage\[utf8]{inputenc}
+\usepackage{textcomp}
+
+% Graphics and tables
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{booktabs}
+\usepackage{subcaption}
+
+% Math environment
+\usepackage{amsmath,amssymb}
+
+% Hyperlinks
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Personalized Movie Recommendations with MovieLens 100K}
+\author{Your Name \ Your Institution}
+\maketitle
+
+\begin{abstract}
+This paper presents a reproducible pipeline for building personalized movie recommender systems using the MovieLens 100K dataset. We implement and compare a global-mean baseline, neighborhood-based collaborative filtering (user--user and item--item), and matrix factorization via singular value decomposition (SVD). We evaluate performance on rating accuracy (RMSE) and ranking quality (Precision\@10, NDCG\@10), and discuss trade-offs, hyperparameter impacts, cold-start strategies, and practical deployment considerations. Our findings indicate that neighborhood methods excel on dense regions, while latent-factor models generalize better under sparsity. Ethical aspects such as filter bubbles, privacy, and fairness are also analyzed, with recommendations for mitigating adverse effects.\cite{sarwar2001item,koren2009matrix,burke2002hybrid,he2017neural,ricci2011introduction,adomavicius2005toward}
+\end{abstract}
+
+\section{Introduction}
+\label{sec\:intro}
+The exponential growth of digital media platforms has resulted in vast catalogs of movies, music, and products, making navigation and discovery a critical challenge for users\~\cite{ricci2011introduction}. Recommender systems address this by predicting user preferences and surfacing relevant items, thereby enhancing engagement and satisfaction\~\cite{adomavicius2005toward}. Collaborative filtering (CF) and matrix factorization (MF) remain cornerstone techniques, underpinning industry solutions such as Netflix's recommendation engine\~\cite{netflix\_prize}. Yet, effective deployment requires careful data handling, model selection, evaluation across multiple metrics, and strategies to handle cold-start scenarios.
+
+This work focuses on the MovieLens 100K dataset as a benchmark for recommender research\~\cite{harper2015movielens}. We develop a full-stack pipeline: data preprocessing, exploratory analysis, model training, and multi-faceted evaluation. Key contributions include:
+\begin{itemize}
+\item A robust data integration process merging user demographics, movie metadata, and ratings.
+\item A comparative study of a baseline, CF, and MF methods across RMSE and ranking metrics, with hyperparameter analysis.
+\item Exploration of cold-start mitigation, deployment considerations, and ethical safeguards.
+\end{itemize}
+
+The remainder of the paper is structured as follows: Section\~\ref{sec\:related} reviews related approaches; Section\~\ref{sec\:dataset} describes the dataset and preprocessing; Section\~\ref{sec\:eda} presents exploratory insights and system overview; Section\~\ref{sec\:methods} details the algorithms; Section\~\ref{sec\:metrics} defines evaluation measures; Section\~\ref{sec\:results} reports experimental findings; Section\~\ref{sec\:deployment} discusses deployment and ethics; and Section\~\ref{sec\:conclusion} concludes with future directions.
+
+\section{Related Work}
+\label{sec\:related}
+Early CF techniques leveraged user--item co-occurrence to infer preferences\~\cite{herlocker1999algorithmic}. Sarwar et al. introduced item-based CF for scalability\~\cite{sarwar2001item}, while Koren et al. popularized MF via SVD in the Netflix Prize\~\cite{koren2009matrix}. Hybrid methods combine CF with content-based filtering to mitigate cold-start\~\cite{burke2002hybrid}, and neural architectures have emerged for capturing complex user-item interactions\~\cite{he2017neural}. Diversity and serendipity have been addressed through topic diversification and re-ranking strategies\~\cite{ziegler2005improving}. Privacy-preserving and fairness-aware recommendations are active research areas\~\cite{berkovsky2019privacy,calders2010three}. Our unified framework extends this literature by integrating classical, hybrid, and deep approaches under a consistent evaluation suite.
+
+\section{Dataset and Preprocessing}
+\label{sec\:dataset}
+The MovieLens 100K dataset contains 100,000 ratings (1--5) by 943 users on 1,682 movies\~\cite{harper2015movielens}. It comprises three files:
+\begin{itemize}
+\item \texttt{u.data}: user--movie--rating triples with timestamps.
+\item \texttt{u.user}: demographic attributes (age, gender, occupation, zip).
+\item \texttt{u.item}: metadata (title, release date, URL, 19 binary genres).
+\end{itemize}
+
+We implemented a preprocessing pipeline in Python (see Fig.\~\ref{fig\:pipeline}):
+\begin{enumerate}
+\item Deduplicate and drop missing records.
+\item Standardize date formats and fill missing genre flags.
+\item Merge tables on \texttt{user\_id} and \texttt{item\_id}.
+\item Extract a \texttt{genres} list feature.
+\item Partition into train (80%) and test (20%) splits with stratification on users.
+\end{enumerate}
+
+\begin{figure}\[ht]
+\centering
+\includegraphics\[width=0.8\linewidth]{pipeline\_flow\.png}
+\caption{Data preprocessing and modeling pipeline.}
+\label{fig\:pipeline}
+\end{figure}
+
+The final dataset has \~100K interactions with \~25 features, ready for model training.
+
+\section{Exploratory Data Analysis}
+\label{sec\:eda}
+Table\~\ref{tab\:stats} summarizes basic statistics, while Figs.\~\ref{fig\:rating-dist}--\ref{fig\:genre-popularity} visualize key distributions.
+
+\begin{table}\[ht]
+\centering
+\caption{Dataset summary statistics}
+\label{tab\:stats}
+\begin{tabular}{l r}
+\toprule
+Number of Ratings     & 100{,}000  \\
+Number of Users       & 943       \\
+Number of Movies      & 1{,}682    \\
+Sparsity              & 93.8%   \\
+Mean Rating           & 3.53      \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}\[ht]
+\centering
+\includegraphics\[width=\linewidth]{rating\_distribution.png}
+\caption{Histogram of all user--movie ratings.}
+\label{fig\:rating-dist}
+\end{figure}
+
+\begin{figure}\[ht]
+\centering
+\begin{subfigure}\[b]{0.48\linewidth}
+\includegraphics\[width=\linewidth]{ratings\_per\_user.png}
+\caption{Ratings per user.}
+\label{fig\:user-activity}
+\end{subfigure}
+\hfill
+\begin{subfigure}\[b]{0.48\linewidth}
+\includegraphics\[width=\linewidth]{ratings\_per\_movie.png}
+\caption{Ratings per movie.}
+\label{fig\:movie-activity}
+\end{subfigure}
+\end{figure}
+
+\begin{figure}\[ht]
+\centering
+\includegraphics\[width=\linewidth]{genre\_popularity.png}
+\caption{Top 10 genres by rating count.}
+\label{fig\:genre-popularity}
+\end{figure}
+
+These patterns reveal central rating tendencies, power-law user and item activity, and genre imbalance, motivating the need for robust latent-factor models.
+
+\section{Methods}
+\label{sec\:methods}
+We evaluate three algorithm classes:
+\subsection{Global-Mean Baseline}
+Predict all ratings as the global mean (3.53). Serves as a performance floor\~\cite{gemmeke2014low}.
+
+\subsection{Collaborative Filtering}
+User--user and item--item KNN with cosine similarity, baseline bias correction, and shrinkage\~\cite{vinagre2014matrix}. We tune neighborhood size \$k\in{10,50,100}\$.
+
+\subsection{Matrix Factorization}
+SVD with SGD optimization (Surprise library\~\cite{surprise\_package}), exploring latent dimensions \$f\in{20,50,100}\$, regularization \$\lambda\in{0.01,0.05}\$, and learning rate \$\eta=0.005\$.
+
+\section{Evaluation Metrics}
+\label{sec\:metrics}
+We assess:
+\begin{itemize}
+\item RMSE: root mean squared error for rating accuracy.
+\item Precision\@10 and NDCG\@10: ranking quality for top-10 recommendations with relevance threshold \$\geq 4\$~~\cite{luo2019joint}.
+\item Coverage and diversity metrics to evaluate long-tail and serendipity~~\cite{kunaver2017diversity}.
+\end{itemize}
+
+\section{Experiments and Results}
+\label{sec\:results}
+Table\~\ref{tab\:rmse} and Table\~\ref{tab\:ranking} present rating and ranking performance, respectively.
+
+\begin{table}\[ht]
+\centering
+\caption{Test-set RMSE by algorithm}
+\label{tab\:rmse}
+\begin{tabular}{l c}
+\toprule
+Model                              & RMSE  \\
+\midrule
+Global-Mean Baseline               & 1.124 \\
+User--User CF (\$k=50\$)             & 0.932 \\
+Item--Item CF (\$k=50\$)             & 0.938 \\
+SVD MF (f=50)                      & 0.935 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}\[ht]
+\centering
+\caption{Ranking metrics (top-10)}
+\label{tab\:ranking}
+\begin{tabular}{l c c}
+\toprule
+Model                              & Precision\@10 & NDCG\@10 \\
+\midrule
+User--User CF (\$k=50\$)             & 0.214        & 0.263   \\
+Item--Item CF (\$k=50\$)             & 0.207        & 0.256   \\
+SVD MF (f=50)                      & 0.221        & 0.271   \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+SVD outperforms CF in ranking quality under sparsity, while CF slightly wins on RMSE given dense interactions. Hyperparameter sweeps indicate diminishing returns beyond \$f=50\$ or \$k=100\$.
+
+\section{Deployment and Ethical Considerations}
+\label{sec\:deployment}
+For production, we recommend:
+\begin{itemize}
+\item Incremental retraining to incorporate new users and items.
+\item Caching similarity matrices for low-latency CF queries.
+\item Monitoring model drift and serving A/B test frameworks for updates.
+\end{itemize}
+Ethical watchpoints include filter bubbles\~\cite{nguyen2014exploring}, privacy-preserving data handling\~\cite{berkovsky2019privacy}, and fairness in exposing long-tail content\~\cite{calders2010three}.
+
+\section{Conclusion and Future Work}
+\label{sec\:conclusion}
+We present an end-to-end recommender pipeline on MovieLens 100K, showing that CF excels in data-rich segments, whereas MF offers robustness under sparsity. Future work includes session-based and context-aware deep models\~\cite{hidasi2018recurrent}, graph-based recommendation, and real-time personalization with streaming data.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
